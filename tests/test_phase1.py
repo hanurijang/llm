@@ -20,7 +20,7 @@ import agent as llm  # noqa: E402
 
 class Phase1Defaults(unittest.TestCase):
     def test_version(self) -> None:
-        self.assertEqual(llm.VERSION, "0.14.8")
+        self.assertEqual(llm.VERSION, "0.14.9")
 
     def test_version_matches_readme(self) -> None:
         """README 머리의 버전 표기는 VERSION 과 같아야 한다(버전 올릴 때 함께 갱신)."""
@@ -247,3 +247,12 @@ class RuntimeLimitTests(unittest.TestCase):
             self.assertEqual(llm.configured_int('LLM_TEST_LIMIT', 15, 1, 100), 42)
         with patch.dict('os.environ', {'LLM_TEST_LIMIT': '-1'}):
             self.assertEqual(llm.configured_int('LLM_TEST_LIMIT', 15, 1, 100), 15)
+
+
+class StatelessChatTests(unittest.TestCase):
+    def test_chat_does_not_touch_history(self):
+        from unittest.mock import patch
+        with patch.object(llm, 'complete', return_value=('ok', [], 'stop', None)) as call, patch.object(llm, 'load_history', side_effect=AssertionError('history read')), patch.object(llm, 'save_history', side_effect=AssertionError('history write')):
+            self.assertEqual(llm.cmd_stateless_chat('hello', 'deepseek-flash', False, False), 0)
+            self.assertEqual(len(call.call_args.args[0]), 2)
+            self.assertIsNone(call.call_args.args[1])
