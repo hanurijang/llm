@@ -63,7 +63,7 @@ from llmlib.shell_policy import (
 )
 
 # 실행 배너에 표시할 버전. 사용자에게 보이는 동작이 바뀌면 함께 올린다.
-VERSION = "0.14.0"
+VERSION = "0.14.1"
 
 # 환경변수 파일(.env) 조회 위치. 앞이 우선이고, 시스템 공용 파일은 마지막 폴백이다.
 # (`LLM_ENV_FILE`을 지정하면 그 경로가 가장 먼저 읽힌다.)
@@ -1203,6 +1203,7 @@ def summarize_messages(messages: list[dict[str, Any]], model: str) -> str | None
         "stream": False,
     }
     data = http_json(API_URL, payload)
+    record_usage(data.get("usage"))
     if data.get("error"):
         err = data["error"]
         msg = err.get("message") if isinstance(err, dict) else str(err)
@@ -3812,6 +3813,55 @@ def summarize_args(name: str, raw_args: str) -> str:
     return ", ".join(f"{k}={args[k]}" for k in keys[:4])[:120]
 
 
+
+# Diagnostic limits apply to the entire process, including parallel subagents.
+DIAG_ENABLED = False
+DIAG_LOCK = threading.Lock()
+DIAG_CALLS = 0
+DIAG_MAX_CALLS = 8
+DIAG_MAX_BYTES = 120000
+DIAG_MAX_OUTPUT = 1024
+DIAG_PATH = Path.home() / ".local/share/llm/api_diagnostic.jsonl"
+
+class DiagnosticLimit(RuntimeError):
+    pass
+
+def diagnostic_event(event: dict[str, Any]) -> None:
+    with DIAG_LOCK:
+        DIAG_PATH.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(DIAG_PATH, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        with os.fdopen(fd, "a", encoding="utf-8") as out:
+            out.write(json.dumps({"time": datetime.now().isoformat(), "pid": os.getpid(), **event}, ensure_ascii=False) + "\n")
+    eprint("[diagnostic] " + json.dumps(event, ensure_ascii=False))
+
+def diagnostic_begin(payload: dict[str, Any], purpose: str) -> int:
+    global DIAG_CALLS
+    if not DIAG_ENABLED:
+        return 0
+    payload["max_tokens"] = min(int(payload.get("max_tokens") or DIAG_MAX_OUTPUT), DIAG_MAX_OUTPUT)
+    size = len(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+    with DIAG_LOCK:
+        if DIAG_CALLS >= DIAG_MAX_CALLS or size > DIAG_MAX_BYTES:
+            raise DiagnosticLimit("진단 한도 도달: API 호출 또는 요청 크기 제한")
+        DIAG_CALLS += 1
+        number = DIAG_CALLS
+    messages = payload.get("messages") or []
+    roles = {}
+    for message in messages:
+        role = message.get("role", "unknown")
+        roles[role] = roles.get(role, 0) + len(json.dumps(message, ensure_ascii=False).encode("utf-8"))
+    diagnostic_event({"event": "request", "call": number, "purpose": purpose, "model": payload.get("model"), "stream": payload.get("stream"), "messages": len(messages), "bytes": size, "role_bytes": roles, "tool_bytes": len(json.dumps(payload.get("tools") or [], ensure_ascii=False).encode("utf-8")), "max_tokens": payload["max_tokens"]})
+    return number
+
+def diagnostic_end(number: int, usage: Any = None, error: str | None = None) -> None:
+    if number:
+        safe = {k: v for k, v in (usage or {}).items() if k in USAGE_KEYS and isinstance(v, int)} if isinstance(usage, dict) else {}
+        details = usage.get("completion_tokens_details") if isinstance(usage, dict) else None
+        if isinstance(details, dict) and isinstance(details.get("reasoning_tokens"), int):
+            safe["reasoning_tokens"] = details["reasoning_tokens"]
+        diagnostic_event({"event": "response", "call": number, "usage": safe, "error": error, "usage_available": isinstance(usage, dict)})
+
+
 def report_retry(attempt: int, total: int, reason: str, delay: float) -> None:
     """API 재시도 진행 상황(429·5xx·네트워크)을 한 줄로 알린다."""
     clear_status()
@@ -3819,6 +3869,17 @@ def report_retry(attempt: int, total: int, reason: str, delay: float) -> None:
 
 
 def http_json(url: str, payload: dict[str, Any] | None = None, timeout: int = 180) -> Any:
+    number = diagnostic_begin(payload, "summary" if payload and payload.get("messages", [{}])[0].get("content", "").startswith("You are a precise summarizer.") else ("subagent" if in_subagent() else "completion")) if DIAG_ENABLED and url == API_URL and payload is not None else 0
+    try:
+        result = _http_json(url, payload, timeout)
+    except Exception as exc:
+        diagnostic_end(number, error=type(exc).__name__)
+        raise
+    diagnostic_end(number, result.get("usage") if isinstance(result, dict) else None)
+    return result
+
+
+def _http_json(url: str, payload: dict[str, Any] | None = None, timeout: int = 180) -> Any:
     headers = {
         "Authorization": f"Bearer {api_key()}",
         "Content-Type": "application/json",
@@ -3826,7 +3887,7 @@ def http_json(url: str, payload: dict[str, Any] | None = None, timeout: int = 18
     data = None if payload is None else json.dumps(payload, ensure_ascii=False).encode("utf-8")
     req = urllib.request.Request(url, data=data, headers=headers, method="GET" if data is None else "POST")
     try:
-        with urlopen_with_retry(req, timeout, on_retry=report_retry) as resp:
+        with urlopen_with_retry(req, timeout, on_retry=report_retry, retries=0 if DIAG_ENABLED and url == API_URL else None) as resp:
             body = resp.read().decode("utf-8")
     except urllib.error.HTTPError as exc:
         err = exc.read().decode("utf-8", errors="replace")
@@ -3848,7 +3909,18 @@ class StreamInterrupted(RuntimeError):
         self.finish = finish
 
 
-def stream_chat(
+def stream_chat(payload: dict[str, Any], on_delta: Callable[[str, str], None] | None = None):
+    number = diagnostic_begin(payload, "subagent" if in_subagent() else "completion")
+    try:
+        result = _stream_chat(payload, on_delta)
+    except Exception as exc:
+        diagnostic_end(number, error=type(exc).__name__)
+        raise
+    diagnostic_end(number, result[4])
+    return result
+
+
+def _stream_chat(
     payload: dict[str, Any],
     on_delta: Callable[[str, str], None] | None = None,
 ) -> tuple[str | None, list[dict[str, Any]], str | None, str | None, Any]:
@@ -3876,7 +3948,7 @@ def stream_chat(
             on_delta(kind, text)
 
     try:
-        with urlopen_with_retry(req, 180, on_retry=report_retry) as resp:
+        with urlopen_with_retry(req, 180, on_retry=report_retry, retries=0 if DIAG_ENABLED else None) as resp:
             for raw in resp:
                 line = raw.decode("utf-8", errors="replace").strip()
                 if not line.startswith("data:"):
@@ -4003,6 +4075,8 @@ def complete(
             record_usage(usage)
             return content, tool_calls, finish, reasoning
         except StreamInterrupted as exc:
+            if DIAG_ENABLED and not exc.partial:
+                raise
             if exc.partial:
                 print_warn(
                     f"스트리밍이 중단되어 받은 내용까지만 사용합니다 ({exc}).",
@@ -4014,6 +4088,8 @@ def complete(
                 stream=True,
             )
         except RuntimeError as exc:
+            if DIAG_ENABLED or isinstance(exc, DiagnosticLimit) or str(exc).startswith("API HTTP 402:"):
+                raise
             print_warn(
                 f"스트리밍 실패, 비스트리밍으로 재시도합니다 ({exc}).",
                 stream=True,
@@ -5253,6 +5329,7 @@ def print_cli_help() -> None:
         ("llm", "대화형 REPL"),
         ('llm "질문"', "한 번 실행하고 종료"),
         ("llm bal", "현재 API 잔액"),
+        ("llm --diagnostic", "API 진단 모드 (최대 8회)"),
         ("llm session", "로컬 세션 관리 메뉴"),
         ("llm help", "명령어 도움말"),
     ):
@@ -5964,6 +6041,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument("--help", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--diagnostic", action="store_true", help="API 진단 로그 및 안전 한도")
     parser.add_argument("-s", "--session", help="세션 이름 (이 폴더에 매핑, 기존 매핑은 갈아탐)")
     parser.add_argument(
         "--ref",
@@ -6093,7 +6171,11 @@ def main(argv: list[str] | None = None) -> int:
     raw = list(argv if argv is not None else sys.argv[1:])
     args = parse_args(expand_cli_argv(raw))
 
-    global RATES_OFFLINE
+    global RATES_OFFLINE, DIAG_ENABLED, DIAG_CALLS
+    DIAG_ENABLED = bool(args.diagnostic)
+    DIAG_CALLS = 0
+    if DIAG_ENABLED:
+        eprint(f"진단 모드: 최대 {DIAG_MAX_CALLS}회, 요청 {DIAG_MAX_BYTES} bytes, 출력 {DIAG_MAX_OUTPUT} tokens/회 · {DIAG_PATH}")
     RATES_OFFLINE = bool(args.no_rates)
 
     if args.help:
