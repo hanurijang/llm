@@ -63,7 +63,7 @@ from llmlib.shell_policy import (
 )
 
 # 실행 배너에 표시할 버전. 사용자에게 보이는 동작이 바뀌면 함께 올린다.
-VERSION = "0.14.2"
+VERSION = "0.14.3"
 
 # 환경변수 파일(.env) 조회 위치. 앞이 우선이고, 시스템 공용 파일은 마지막 폴백이다.
 # (`LLM_ENV_FILE`을 지정하면 그 경로가 가장 먼저 읽힌다.)
@@ -3816,6 +3816,7 @@ def summarize_args(name: str, raw_args: str) -> str:
 
 # Diagnostic limits apply to the entire process, including parallel subagents.
 DIAG_ENABLED = False
+DIAG_DRY_RUN = False
 DIAG_LOCK = threading.Lock()
 DIAG_CALLS = 0
 DIAG_MAX_CALLS = 8
@@ -3846,16 +3847,18 @@ def diagnostic_begin(payload: dict[str, Any], purpose: str) -> int:
     payload["max_tokens"] = min(int(payload.get("max_tokens") or DIAG_MAX_OUTPUT), DIAG_MAX_OUTPUT)
     size = len(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
     with DIAG_LOCK:
-        if DIAG_CALLS >= DIAG_MAX_CALLS or size > DIAG_MAX_BYTES:
-            raise DiagnosticLimit("진단 한도 도달: API 호출 또는 요청 크기 제한")
-        DIAG_CALLS += 1
-        number = DIAG_CALLS
+        reason = "call_limit" if DIAG_CALLS >= DIAG_MAX_CALLS else ("request_size" if size > DIAG_MAX_BYTES else ("dry_run" if DIAG_DRY_RUN else None))
+        if reason is None:
+            DIAG_CALLS += 1
+        number = DIAG_CALLS if reason is None else DIAG_CALLS + 1
     messages = payload.get("messages") or []
     roles = {}
     for message in messages:
         role = message.get("role", "unknown")
         roles[role] = roles.get(role, 0) + len(json.dumps(message, ensure_ascii=False).encode("utf-8"))
-    diagnostic_event({"event": "request", "call": number, "purpose": purpose, "model": payload.get("model"), "stream": payload.get("stream"), "messages": len(messages), "bytes": size, "role_bytes": roles, "tool_bytes": len(json.dumps(payload.get("tools") or [], ensure_ascii=False).encode("utf-8")), "max_tokens": payload["max_tokens"]})
+    diagnostic_event({"event": "blocked" if reason else "request", "reason": reason, "largest_messages": sorted([{"index": i, "role": m.get("role"), "bytes": len(json.dumps(m, ensure_ascii=False).encode("utf-8"))} for i, m in enumerate(messages)], key=lambda m: m["bytes"], reverse=True)[:10], "call": number, "purpose": purpose, "model": payload.get("model"), "stream": payload.get("stream"), "messages": len(messages), "bytes": size, "role_bytes": roles, "tool_bytes": len(json.dumps(payload.get("tools") or [], ensure_ascii=False).encode("utf-8")), "max_tokens": payload["max_tokens"]})
+    if reason:
+        raise DiagnosticLimit(f"API 전송 차단: {reason} · 요청 {size:,} bytes / 제한 {DIAG_MAX_BYTES:,} bytes · {DIAG_PATH}")
     return number
 
 def diagnostic_end(number: int, usage: Any = None, error: str | None = None) -> None:
@@ -6050,6 +6053,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument("--help", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--diagnostic-dry-run", action="store_true", help="API 전송 없이 요청 구성 기록")
     parser.add_argument("--diagnostic", action="store_true", help="API 진단 로그 및 안전 한도")
     parser.add_argument("-s", "--session", help="세션 이름 (이 폴더에 매핑, 기존 매핑은 갈아탐)")
     parser.add_argument(
@@ -6180,8 +6184,9 @@ def main(argv: list[str] | None = None) -> int:
     raw = list(argv if argv is not None else sys.argv[1:])
     args = parse_args(expand_cli_argv(raw))
 
-    global RATES_OFFLINE, DIAG_ENABLED, DIAG_CALLS
-    DIAG_ENABLED = bool(args.diagnostic)
+    global RATES_OFFLINE, DIAG_ENABLED, DIAG_CALLS, DIAG_DRY_RUN
+    DIAG_DRY_RUN = bool(args.diagnostic_dry_run)
+    DIAG_ENABLED = bool(args.diagnostic or DIAG_DRY_RUN)
     DIAG_CALLS = 0
     if DIAG_ENABLED:
         eprint(f"진단 모드: 최대 {DIAG_MAX_CALLS}회, 요청 {DIAG_MAX_BYTES} bytes, 출력 {DIAG_MAX_OUTPUT} tokens/회 · {DIAG_PATH}")
