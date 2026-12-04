@@ -63,7 +63,7 @@ from llmlib.shell_policy import (
 )
 
 # 실행 배너에 표시할 버전. 사용자에게 보이는 동작이 바뀌면 함께 올린다.
-VERSION = "0.14.1"
+VERSION = "0.14.2"
 
 # 환경변수 파일(.env) 조회 위치. 앞이 우선이고, 시스템 공용 파일은 마지막 폴백이다.
 # (`LLM_ENV_FILE`을 지정하면 그 경로가 가장 먼저 읽힌다.)
@@ -3823,6 +3823,11 @@ DIAG_MAX_BYTES = 120000
 DIAG_MAX_OUTPUT = 1024
 DIAG_PATH = Path.home() / ".local/share/llm/api_diagnostic.jsonl"
 
+class InsufficientBalance(RuntimeError):
+    """API 결제 잔액 부족: 재시도하지 않는다."""
+    pass
+
+
 class DiagnosticLimit(RuntimeError):
     pass
 
@@ -3891,6 +3896,8 @@ def _http_json(url: str, payload: dict[str, Any] | None = None, timeout: int = 1
             body = resp.read().decode("utf-8")
     except urllib.error.HTTPError as exc:
         err = exc.read().decode("utf-8", errors="replace")
+        if exc.code == 402:
+            raise InsufficientBalance("DeepSeek API 잔액이 부족합니다. /bal 또는 llm bal로 잔액을 확인하고 충전해 주세요: https://platform.deepseek.com/top_up") from exc
         raise RuntimeError(f"API HTTP {exc.code}: {err[:500]}") from exc
     except urllib.error.URLError as exc:
         raise RuntimeError(f"네트워크 오류: {exc.reason}") from exc
@@ -4011,6 +4018,8 @@ def _stream_chat(
                     finish = str(choice["finish_reason"])
     except urllib.error.HTTPError as exc:
         err = exc.read().decode("utf-8", errors="replace")
+        if exc.code == 402:
+            raise InsufficientBalance("DeepSeek API 잔액이 부족합니다. /bal 또는 llm bal로 잔액을 확인하고 충전해 주세요: https://platform.deepseek.com/top_up") from exc
         raise RuntimeError(f"API HTTP {exc.code}: {err[:500]}") from exc
     except RuntimeError:
         raise
@@ -4088,7 +4097,7 @@ def complete(
                 stream=True,
             )
         except RuntimeError as exc:
-            if DIAG_ENABLED or isinstance(exc, DiagnosticLimit) or str(exc).startswith("API HTTP 402:"):
+            if DIAG_ENABLED or isinstance(exc, (DiagnosticLimit, InsufficientBalance)) or str(exc).startswith("API HTTP 402:"):
                 raise
             print_warn(
                 f"스트리밍 실패, 비스트리밍으로 재시도합니다 ({exc}).",
@@ -5571,7 +5580,7 @@ def cmd_agent(
                 )
             except RuntimeError as exc:
                 clear_status()
-                print_error(f"API 오류: {exc}", stream=True)
+                print_error(str(exc) if isinstance(exc, InsufficientBalance) else f"API 오류: {exc}", stream=True)
                 return 1
 
             clear_status()
