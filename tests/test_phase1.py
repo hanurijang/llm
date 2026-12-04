@@ -20,7 +20,7 @@ import agent as llm  # noqa: E402
 
 class Phase1Defaults(unittest.TestCase):
     def test_version(self) -> None:
-        self.assertEqual(llm.VERSION, "0.14.7")
+        self.assertEqual(llm.VERSION, "0.14.8")
 
     def test_version_matches_readme(self) -> None:
         """README 머리의 버전 표기는 VERSION 과 같아야 한다(버전 올릴 때 함께 갱신)."""
@@ -238,3 +238,12 @@ class Phase2Cli(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RuntimeLimitTests(unittest.TestCase):
+    def test_configured_int(self):
+        from unittest.mock import patch
+        with patch.dict('os.environ', {'LLM_TEST_LIMIT': '42'}):
+            self.assertEqual(llm.configured_int('LLM_TEST_LIMIT', 15, 1, 100), 42)
+        with patch.dict('os.environ', {'LLM_TEST_LIMIT': '-1'}):
+            self.assertEqual(llm.configured_int('LLM_TEST_LIMIT', 15, 1, 100), 15)
