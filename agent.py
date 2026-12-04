@@ -63,7 +63,7 @@ from llmlib.shell_policy import (
 )
 
 # 실행 배너에 표시할 버전. 사용자에게 보이는 동작이 바뀌면 함께 올린다.
-VERSION = "0.14.7"
+VERSION = "0.14.8"
 
 # 환경변수 파일(.env) 조회 위치. 앞이 우선이고, 시스템 공용 파일은 마지막 폴백이다.
 # (`LLM_ENV_FILE`을 지정하면 그 경로가 가장 먼저 읽힌다.)
@@ -3841,6 +3841,7 @@ DIAG_MAX_CALLS = 8
 DIAG_MAX_BYTES = 120000
 DIAG_MAX_OUTPUT = 1024
 FINAL_MAX_OUTPUT = 4096
+AGENT_MAX_OUTPUT = 4096
 DIAG_PATH = Path.home() / ".local/share/llm/api_diagnostic.jsonl"
 
 class InsufficientBalance(RuntimeError):
@@ -5614,7 +5615,8 @@ def cmd_agent(
             predicted = estimate(api_messages, tools)
             final_tools = None
             output_limit = 1024
-            if not chat_only and step > 1 and (finalizing or remaining < 2 * predicted + 2048):
+            exploration_cap = min(AGENT_MAX_OUTPUT, DIAG_MAX_OUTPUT) if DIAG_ENABLED else AGENT_MAX_OUTPUT
+            if not chat_only and step > 1 and (finalizing or remaining < 2 * predicted + exploration_cap + min(FINAL_MAX_OUTPUT, 1024)):
                 finalizing = True
                 print_info("토큰 예산 보호: 추가 탐색 없이 확보한 자료로 최종 답변을 작성합니다.")
                 # Prefer the original prefix and tool schemas for provider cache reuse.
@@ -5639,7 +5641,7 @@ def cmd_agent(
                         evidence.pop(0)
                         api_messages[-1]["content"] = latest + "\n\nEvidence:\n" + "\n\n".join(evidence)
                 output_limit = min(FINAL_MAX_OUTPUT, max(0, remaining - estimate(api_messages, final_tools)))
-            if not DIAG_DRY_RUN and estimate(api_messages, final_tools if finalizing else tools) + (output_limit if finalizing else 1024) > remaining or (finalizing and output_limit < 256):
+            if not DIAG_DRY_RUN and (estimate(api_messages, final_tools if finalizing else tools) + (output_limit if finalizing else min(exploration_cap, 1024)) > remaining or (finalizing and output_limit < 256)):
                 content = "토큰 예산 부족으로 추가 API 호출을 생략했습니다. 작업은 미완료입니다. 확보한 도구 결과는 세션 기록에 남아 있습니다."
                 tool_calls, finish, reasoning = [], "budget", None
                 finalizing = True
@@ -5648,7 +5650,7 @@ def cmd_agent(
                     content, tool_calls, finish, reasoning = complete(
                         api_messages, final_tools if finalizing else tools, model, stream,
                         False if finalizing else thinking, on_delta=progress,
-                        max_tokens=output_limit if finalizing else min(4096, max(256, remaining - predicted)),
+                        max_tokens=output_limit if finalizing else min(exploration_cap, max(256, remaining - predicted)),
                         force_final=finalizing,
                     )
                 except RuntimeError as exc:
@@ -6255,8 +6257,34 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+def configured_int(name: str, default: int, minimum: int, maximum: int) -> int:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+        if minimum <= value <= maximum:
+            return value
+    except ValueError:
+        pass
+    eprint(f"환경변수 {name}: {minimum}~{maximum} 범위의 정수가 필요합니다. 기본값 {default} 사용.")
+    return default
+
+
+def load_runtime_limits() -> None:
+    global TURN_TOKEN_BUDGET, DEFAULT_MAX_STEPS, SUBAGENT_MAX_STEPS
+    global FINAL_MAX_OUTPUT, DIAG_MAX_OUTPUT, AGENT_MAX_OUTPUT
+    TURN_TOKEN_BUDGET = configured_int("LLM_TURN_TOKEN_BUDGET", 30000, 8000, 1000000)
+    DEFAULT_MAX_STEPS = configured_int("LLM_MAX_STEPS", 15, 1, 1000)
+    SUBAGENT_MAX_STEPS = configured_int("LLM_SUBAGENT_MAX_STEPS", 5, 1, 100)
+    FINAL_MAX_OUTPUT = configured_int("LLM_FINAL_MAX_TOKENS", 4096, 256, 8192)
+    DIAG_MAX_OUTPUT = configured_int("LLM_DIAG_MAX_TOKENS", 1024, 256, 8192)
+    AGENT_MAX_OUTPUT = configured_int("LLM_AGENT_MAX_TOKENS", 4096, 256, 8192)
+
+
 def main(argv: list[str] | None = None) -> int:
     load_dotenv()
+    load_runtime_limits()
     init_color()
     raw = list(argv if argv is not None else sys.argv[1:])
     args = parse_args(expand_cli_argv(raw))
@@ -6266,7 +6294,7 @@ def main(argv: list[str] | None = None) -> int:
     DIAG_ENABLED = bool(args.diagnostic or DIAG_DRY_RUN)
     DIAG_CALLS = 0
     if DIAG_ENABLED:
-        eprint(f"진단 모드: 최대 {DIAG_MAX_CALLS}회, 요청 {DIAG_MAX_BYTES} bytes, 출력 {DIAG_MAX_OUTPUT} tokens/회 · {DIAG_PATH}")
+        eprint(f"진단 모드: 최대 {DIAG_MAX_CALLS}회, 요청 {DIAG_MAX_BYTES} bytes, 탐색 출력 최대 {min(AGENT_MAX_OUTPUT, DIAG_MAX_OUTPUT)} / 최종 출력 최대 {FINAL_MAX_OUTPUT} tokens · 턴 예산 {TURN_TOKEN_BUDGET:,} · {DIAG_PATH}")
     RATES_OFFLINE = bool(args.no_rates)
 
     if args.help:
