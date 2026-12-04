@@ -63,7 +63,7 @@ from llmlib.shell_policy import (
 )
 
 # 실행 배너에 표시할 버전. 사용자에게 보이는 동작이 바뀌면 함께 올린다.
-VERSION = "0.14.4"
+VERSION = "0.14.5"
 
 # 환경변수 파일(.env) 조회 위치. 앞이 우선이고, 시스템 공용 파일은 마지막 폴백이다.
 # (`LLM_ENV_FILE`을 지정하면 그 경로가 가장 먼저 읽힌다.)
@@ -99,9 +99,12 @@ DEFAULT_MODEL = os.environ.get("LLM_MODEL", "deepseek-flash")
 # 에이전트 루프 기본 최대 단계. 한도에 도달하면 이어서 진행할지 묻고,
 # y면 같은 값만큼 한도를 늘려 계속한다.
 DEFAULT_MAX_STEPS = 15
-MAX_READ_BYTES = 200_000
-MAX_TOOL_CHARS = 80_000
-MAX_GREP_HITS = 80
+MAX_READ_BYTES = 8_000
+MAX_TOOL_CHARS = 8_000
+TURN_TOKEN_BUDGET = 30_000
+READ_DEFAULT_LINES = 80
+READ_MAX_LINES = 160
+MAX_GREP_HITS = 30
 MAX_RULES_CHARS = 24_000
 RULES_REL = Path(".llm") / "rules.md"
 
@@ -2018,11 +2021,11 @@ def tool_schemas() -> list[dict[str, Any]]:
         ),
         fn(
             "read",
-            "파일 읽기. 큰 파일은 offset/limit 사용.",
+            "파일 읽기. 기본 80줄, 최대 160줄. 검색으로 위치를 찾고 offset/limit 사용.",
             {
                 "path": {"type": "string", "description": "워크스페이스 상대 경로"},
                 "offset": {"type": "integer", "description": "시작 줄(1부터)"},
-                "limit": {"type": "integer", "description": "최대 줄 수"},
+                "limit": {"type": "integer", "description": "최대 줄 수(기본 80, 최대 160)"},
             },
             ["path"],
         ),
@@ -2079,7 +2082,7 @@ def tool_schemas() -> list[dict[str, Any]]:
                     "description": "grep 결과 형태: 일치 줄(기본)·파일명만·파일별 개수",
                 },
                 "context": {"type": "integer", "description": "grep 일치 줄 앞뒤로 보여줄 줄 수(0~20)"},
-                "max_results": {"type": "integer", "description": "grep 최대 결과 줄 수(기본 80)"},
+                "max_results": {"type": "integer", "description": "grep 최대 결과 줄 수(기본 30, 최대 100)"},
             },
             [],
         ),
@@ -2357,20 +2360,25 @@ def tool_read_file(root: Path, args: dict[str, Any]) -> str:
         offset = 1
     limit = args.get("limit")
     start = offset - 1
-    end = start + int(limit) if limit else len(lines)
+    end = min(len(lines), start + max(1, min(int(limit or READ_DEFAULT_LINES), READ_MAX_LINES)))
     slice_lines = lines[start:end]
     numbered = []
+    used = len(str(path).encode("utf-8")) + 128
     for i, line in enumerate(slice_lines, start=offset):
         if len(line) > READ_MAX_LINE_CHARS:  # 압축된 js 같은 초장문 줄은 자른다
             line = line[:READ_MAX_LINE_CHARS] + f" … [+{len(line) - READ_MAX_LINE_CHARS}자]"
-        numbered.append(f"{i:>6}|{line}")
+        row = f"{i:>6}|{line}"
+        size = len(row.encode("utf-8")) + 1
+        if used + size > MAX_READ_BYTES:
+            end = i - 1
+            break
+        numbered.append(row)
+        used += size
     header = f"{path} ({len(lines)} lines)"
     body = "\n".join(numbered)
     if end < len(lines):
-        body += f"\n... [{len(lines) - end} more lines; use offset/limit]"
+        body += f"\n... [{len(lines) - end} more lines; next offset={end + 1}]"
     result = header + "\n" + body
-    if len(result.encode("utf-8")) > MAX_READ_BYTES:
-        return clip(result, MAX_READ_BYTES)
     return result
 
 
@@ -2910,7 +2918,7 @@ def tool_grep(root: Path, args: dict[str, Any]) -> str:
         return f"ERROR: 알 수 없는 output: {output} (content|files|count)"
     try:
         context = max(0, min(int(args.get("context") or 0), 20))
-        max_hits = max(1, min(int(args.get("max_results") or MAX_GREP_HITS), 500))
+        max_hits = max(1, min(int(args.get("max_results") or MAX_GREP_HITS), 100))
     except (TypeError, ValueError):
         return "ERROR: context/max_results 는 정수여야 합니다."
     glob_pat = args.get("glob")
@@ -3583,10 +3591,15 @@ def tool_shell(
             "끝나지 않는 명령은 background=true 로 실행하세요)"
         )
     parts = [f"exit {proc.returncode}"]
+    def bounded_output(value: str, limit: int) -> str:
+        if len(value) <= limit:
+            return value
+        half = limit // 2
+        return value[:half] + f"\n... [{len(value)-limit} chars omitted; narrow command output] ...\n" + value[-half:]
     if proc.stdout:
-        parts.append("--- stdout ---\n" + proc.stdout)
+        parts.append("--- stdout ---\n" + bounded_output(proc.stdout, 3800))
     if proc.stderr:
-        parts.append("--- stderr ---\n" + proc.stderr)
+        parts.append("--- stderr ---\n" + bounded_output(proc.stderr, 3800))
     return clip("\n".join(parts))
 
 
@@ -3667,7 +3680,7 @@ def tool_task(root: Path, args: dict[str, Any]) -> str:
                 else:
                     result = run_tool(name, fn.get("arguments") or "{}", root, yes=False)
                 messages.append(
-                    {"role": "tool", "tool_call_id": tc.get("id") or "", "name": name, "content": clip(result, 30_000)}
+                    {"role": "tool", "tool_call_id": tc.get("id") or "", "name": name, "content": clip(result)}
                 )
         return f"ERROR: 서브에이전트가 {SUBAGENT_MAX_STEPS}단계 안에 끝내지 못했습니다(도구 {calls}회)."
     except RuntimeError as exc:
@@ -3749,7 +3762,7 @@ def run_tool(
     except OSError as exc:
         result = f"ERROR: {exc}"
     # 알려진 비밀값(API 키 등)이 결과에 섞였으면 모델에 보내기 전에 가린다.
-    return guard.redact(result, secret_values(root))
+    return clip(guard.redact(result, secret_values(root)))
 
 
 def summarize_args(name: str, raw_args: str) -> str:
@@ -5517,10 +5530,23 @@ def cmd_agent(
 
     step = 0
     step_limit = max_steps
+    token_limit = TURN_TOKEN_BUDGET
     started = time.monotonic()
     try:
         while True:
             step += 1
+            used_tokens = USAGE_TOTAL.get("total_tokens", 0)
+            if used_tokens >= token_limit:
+                print_warn(f"턴 토큰 예산 도달: {used_tokens:,} / {token_limit:,}", stream=True)
+                if not sys.stdin.isatty() or DIAG_ENABLED:
+                    return 1
+                try:
+                    answer = input(f"{TURN_TOKEN_BUDGET:,} 토큰 예산을 추가할까요? [y/N]: ").strip().lower()
+                except (EOFError, KeyboardInterrupt):
+                    return 1
+                if answer not in {"y", "yes"}:
+                    return 1
+                token_limit = used_tokens + TURN_TOKEN_BUDGET
             if step > step_limit:
                 # 한도 도달: 바로 끝내지 않고 이어서 진행할지 묻는다.
                 if not ask_continue_steps(step_limit, max_steps):
@@ -5543,7 +5569,7 @@ def cmd_agent(
 
             # 비용 절감을 위해 오래된 도구 결과를 먼저 줄이고, 그래도
             # 문맥이 큰 경우에만 유료 요약 API를 호출한다.
-            messages, cleared, saved = clear_old_tool_results(messages, trigger=12_000, keep=4, min_chars=600)
+            messages, cleared, saved = clear_old_tool_results(messages, trigger=24_000, keep=6, min_chars=1000)
             if cleared:
                 print_info(f"오래된 도구 결과 {cleared}개 정리 · {saved:,}자 절감")
                 save_history(history_file, messages)
