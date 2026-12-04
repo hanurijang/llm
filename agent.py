@@ -63,7 +63,7 @@ from llmlib.shell_policy import (
 )
 
 # 실행 배너에 표시할 버전. 사용자에게 보이는 동작이 바뀌면 함께 올린다.
-VERSION = "0.14.8"
+VERSION = "0.14.9"
 
 # 환경변수 파일(.env) 조회 위치. 앞이 우선이고, 시스템 공용 파일은 마지막 폴백이다.
 # (`LLM_ENV_FILE`을 지정하면 그 경로가 가장 먼저 읽힌다.)
@@ -709,7 +709,16 @@ def load_dotenv(*paths: Path) -> list[Path]:
             key = key.strip()
             if key.startswith("export "):
                 key = key[len("export "):].strip()
-            val = val.strip().strip("'").strip('"')
+            val = val.strip()
+            if val.startswith(("'", '"')):
+                try:
+                    parts = shlex.split(val, comments=True)
+                    if len(parts) == 1:
+                        val = parts[0]
+                except ValueError:
+                    pass
+            else:
+                val = re.split(r"\s+#", val, maxsplit=1)[0].rstrip()
             if key and key not in os.environ:
                 os.environ[key] = val
         loaded.append(path)
@@ -5458,6 +5467,45 @@ def session_manager(root: Path) -> int:
                 print_ok("세션을 삭제했습니다.")
 
 
+def cmd_stateless_chat(prompt: str, model: str, stream: bool, show_thinking: bool) -> int:
+    """One independent request; never load or save agent history."""
+    reset_usage()
+    messages = [
+        {"role": "system", "content": build_chat_system_prompt()},
+        {"role": "user", "content": prompt},
+    ]
+    estimated = (len(json.dumps(messages, ensure_ascii=False).encode("utf-8")) + 2) // 3
+    limit = min(FINAL_MAX_OUTPUT, TURN_TOKEN_BUDGET - estimated)
+    if limit < 256 and not DIAG_DRY_RUN:
+        print_warn("CHAT 요청이 토큰 예산을 초과합니다.")
+        return 1
+    try:
+        content, calls, finish, _ = complete(
+            messages, None, model, stream, False,
+            on_delta=make_stream_progress(show_thinking) if stream else None,
+            max_tokens=max(256, limit),
+        )
+    except RuntimeError as exc:
+        clear_status()
+        print_error(str(exc), stream=True)
+        return 1
+    except KeyboardInterrupt:
+        clear_status()
+        PANEL.close()
+        return 130
+    clear_status()
+    PANEL.close()
+    if finish == "length":
+        print_warn("출력 한도에 도달했습니다. CHAT은 이전 답변을 기억하지 않습니다.")
+    if not content:
+        print_warn(f"빈 응답 (finish={finish})")
+        return 1
+    print_title("🤖 답변")
+    render_markdown(content)
+    print(f"{C.dim}{rule()}{C.reset}")
+    return 0
+
+
 def cmd_agent(
     prompt: str,
     session: str,
@@ -5479,6 +5527,8 @@ def cmd_agent(
     auto_pull: bool = True,
     startup: bool = True,
 ) -> int:
+    if chat_only:
+        return cmd_stateless_chat(prompt, model, stream, show_thinking)
     if startup:
         print_banner(session, root, chat_only, ask_mode=ask_mode, ask_source=ask_source)
         print_continue_status(root, session, history_file)
@@ -5813,6 +5863,8 @@ def expand_cli_argv(argv: list[str]) -> list[str]:
 
     실제 규칙은 `llmlib/cliargs.py`(순수 함수)에 있고, 여기서는 사용법 출력만 맡는다.
     """
+    if argv and argv[0] == "agent":
+        return ["--agent", "--interactive", *argv[1:]] if len(argv) == 1 else ["--agent", *argv[1:]]
     expanded, err = cliargs.expand(argv)
     if err:
         print_error(err)
@@ -5982,7 +6034,8 @@ def cmd_repl(
     print_banner(
         session, root, args.chat, ask_mode=ask_mode, ask_source=ask_source, repl=True
     )
-    print_continue_status(root, session, history_file)
+    if not args.chat:
+        print_continue_status(root, session, history_file)
     print(f"  {C.dim}/agent · /chat · /plan · /undo · /bal · /prompt · /help · /exit{C.reset}")
     print()
     setup_readline()
@@ -6030,7 +6083,7 @@ def cmd_repl(
             elif cmd == "/chat":
                 chat_only = True
                 RUN.plan_mode = False
-                print_ok("채팅 모드")
+                print_ok("CHAT 모드 — 질문마다 독립 처리, 기록 없음")
             elif cmd == "/agent":
                 chat_only = False
                 RUN.plan_mode = False
@@ -6141,7 +6194,9 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         metavar="세션",
         help="다른 세션의 맥락을 이번 세션에 1회 주입 (여러 번 지정 가능, 참조 대상은 읽기 전용)",
     )
-    parser.add_argument("--chat", action="store_true", help="도구 없이 순수 채팅")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--chat", action="store_true", help="기록 없는 일회성 채팅")
+    modes.add_argument("--agent", action="store_true", help="맥락과 도구를 사용하는 에이전트")
     parser.add_argument(
         "-i",
         "--interactive",
@@ -6288,6 +6343,12 @@ def main(argv: list[str] | None = None) -> int:
     init_color()
     raw = list(argv if argv is not None else sys.argv[1:])
     args = parse_args(expand_cli_argv(raw))
+    explicit_chat = args.chat
+    mode = os.environ.get("LLM_DEFAULT_MODE", "chat").strip().lower() or "chat"
+    if mode not in {"chat", "agent"}:
+        eprint("LLM_DEFAULT_MODE는 chat 또는 agent여야 합니다. chat 사용.")
+        mode = "chat"
+    args.chat = not (args.agent or args.plan or args.ref) and (explicit_chat or mode == "chat")
 
     global RATES_OFFLINE, DIAG_ENABLED, DIAG_CALLS, DIAG_DRY_RUN
     DIAG_DRY_RUN = bool(args.diagnostic_dry_run)
@@ -6302,6 +6363,9 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.balance:
         return cmd_balance()
+    if args.chat and args.prompt and not (args.interactive or args.view or args.run or args.clear or args.delete or args.summarize or args.undo or args.rules or args.init_rules or args.session_adopt or args.list_sessions or args.sync_history or args.allow_list or args.allow_clear or args.shell_log is not None or args.shell_log_clear):
+        parts = args.prompt[1:] if args.prompt[0] == "--" else args.prompt
+        return cmd_stateless_chat(" ".join(parts), args.model, not args.no_stream, args.show_thinking)
 
     # 세션은 "지금 이 폴더"에만 묶인다. --root 같은 경로 우회는 두지 않는다.
     root = Path.cwd().resolve()
@@ -6348,7 +6412,7 @@ def main(argv: list[str] | None = None) -> int:
     # 파이프·리다이렉션은 1턴, --once(`llm ask`)나 `llm chat`/`llm plan` 은 1턴이다.
     # 인자가 없으면 터미널에서 REPL, 인자 질문이 있으면 언제나 한 번 실행.
     interactive_default = (
-        not inspect_only and not args.interactive and not (args.chat or args.plan)
+        not inspect_only and not args.interactive and not (explicit_chat or args.plan)
         and not prompt and cliargs.wants_repl(args.once, sys.stdin.isatty(), sys.stdout.isatty())
     )
 
