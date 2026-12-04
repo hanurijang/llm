@@ -42,6 +42,22 @@ load_env_file() {
         [[ "$key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || continue
         [ -n "${!key+x}" ] && continue            # 이미 있으면 유지(앞 파일 우선)
         val="${val#"${val%%[![:space:]]*}"}"      # 값 앞 공백 제거
+        # Strip whitespace-delimited comments outside quotes; never evaluate shell code.
+        local clean="" quote="" ch prev="" i
+        for ((i=0; i<${#val}; i++)); do
+            ch="${val:i:1}"
+            if [ -z "$quote" ]; then
+                case "$ch" in
+                    \"|\') quote="$ch" ;;
+                    '#') if [[ "$prev" =~ [[:space:]] ]]; then break; fi ;;
+                esac
+            elif [ "$ch" = "$quote" ]; then
+                quote=""
+            fi
+            clean+="$ch"
+            prev="$ch"
+        done
+        val="${clean%"${clean##*[![:space:]]}"}"
         case "$val" in
             \"*\") val="${val#\"}"; val="${val%\"}" ;;
             \'*\') val="${val#\'}"; val="${val%\'}" ;;
