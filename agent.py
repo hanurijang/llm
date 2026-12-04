@@ -63,7 +63,7 @@ from llmlib.shell_policy import (
 )
 
 # 실행 배너에 표시할 버전. 사용자에게 보이는 동작이 바뀌면 함께 올린다.
-VERSION = "0.14.3"
+VERSION = "0.14.4"
 
 # 환경변수 파일(.env) 조회 위치. 앞이 우선이고, 시스템 공용 파일은 마지막 폴백이다.
 # (`LLM_ENV_FILE`을 지정하면 그 경로가 가장 먼저 읽힌다.)
@@ -98,7 +98,7 @@ HISTORY_BASE = HISTORY_DIR
 DEFAULT_MODEL = os.environ.get("LLM_MODEL", "deepseek-flash")
 # 에이전트 루프 기본 최대 단계. 한도에 도달하면 이어서 진행할지 묻고,
 # y면 같은 값만큼 한도를 늘려 계속한다.
-DEFAULT_MAX_STEPS = 100
+DEFAULT_MAX_STEPS = 15
 MAX_READ_BYTES = 200_000
 MAX_TOOL_CHARS = 80_000
 MAX_GREP_HITS = 80
@@ -108,15 +108,15 @@ RULES_REL = Path(".llm") / "rules.md"
 # 대화 자동 요약/백업 설정
 # 트리거는 "압축 대상"(최근 SUMMARY_KEEP_RECENT개를 뺀 앞부분)만 보고 판단한다.
 # 최근 메시지는 어차피 남기므로 대용량 도구 출력 몇 개로 요약이 걸리지 않게 한다.
-SUMMARY_TRIGGER_CHARS = 120_000
-SUMMARY_TRIGGER_MESSAGES = 160
-SUMMARY_KEEP_RECENT = 24
+SUMMARY_TRIGGER_CHARS = 30_000
+SUMMARY_TRIGGER_MESSAGES = 40
+SUMMARY_KEEP_RECENT = 12
 # 요약 직후에는 새 메시지가 이만큼 쌓이기 전까지 다시 요약하지 않는다(쿨다운).
-SUMMARY_MIN_NEW_MESSAGES = 50
+SUMMARY_MIN_NEW_MESSAGES = 16
 SUMMARY_MAX_CHARS = 4_000
 # 실제 입력 토큰(API usage.prompt_tokens)이 이 값을 넘으면 문자 수와 무관하게 압축한다.
 COMPACT_TOKENS_ENV = "LLM_COMPACT_TOKENS"
-COMPACT_TOKENS_DEFAULT = 90_000
+COMPACT_TOKENS_DEFAULT = 12_000
 SUMMARY_DIR_NAME = "summaries"
 SUMMARY_MARKER = "[이전 대화 요약]"
 # 요약 시점의 메시지 수를 요약본 본문에 흔적 없이 남겨 쿨다운 판단에 쓴다.
@@ -1151,7 +1151,8 @@ def should_summarize(messages: list[dict[str, Any]]) -> bool:
 
     if len(head) > SUMMARY_TRIGGER_MESSAGES:
         return True
-    return history_chars(head) > SUMMARY_TRIGGER_CHARS
+    return (history_chars(head) > SUMMARY_TRIGGER_CHARS or
+            len(json.dumps(head, ensure_ascii=False).encode('utf-8')) > 60_000)
 
 
 def summarize_prompt(messages: list[dict[str, Any]]) -> str:
@@ -1203,7 +1204,9 @@ def summarize_messages(messages: list[dict[str, Any]], model: str) -> str | None
         "stream": False,
     }
     data = http_json(API_URL, payload)
+    previous_prompt_tokens = LAST_PROMPT_TOKENS
     record_usage(data.get("usage"))
+    globals()["LAST_PROMPT_TOKENS"] = previous_prompt_tokens
     if data.get("error"):
         err = data["error"]
         msg = err.get("message") if isinstance(err, dict) else str(err)
@@ -3617,7 +3620,7 @@ def tool_web_fetch(args: dict[str, Any]) -> str:
     return web.fetch_text(url, max_chars=max_chars)
 
 
-SUBAGENT_MAX_STEPS = 25
+SUBAGENT_MAX_STEPS = 5
 SUBAGENT_TOOLS = ("read", "find", "shell", "web_fetch")
 SUBAGENT_NOTE = (
     "\nYou are a READ-ONLY sub-agent launched by the main agent for one focused task.\n"
@@ -5540,13 +5543,14 @@ def cmd_agent(
 
             # 비용 절감을 위해 오래된 도구 결과를 먼저 줄이고, 그래도
             # 문맥이 큰 경우에만 유료 요약 API를 호출한다.
-            messages, cleared, saved = clear_old_tool_results(messages)
+            messages, cleared, saved = clear_old_tool_results(messages, trigger=12_000, keep=4, min_chars=600)
             if cleared:
                 print_info(f"오래된 도구 결과 {cleared}개 정리 · {saved:,}자 절감")
                 save_history(history_file, messages)
-            messages = maybe_summarize(
-                session, history_file, messages, model, auto=True,
-            )
+            if not DIAG_DRY_RUN:
+                messages = maybe_summarize(
+                    session, history_file, messages, model, auto=True,
+                )
 
             # API 호출 직전 최종 구조 검증
             repaired_messages = repair_history(messages)
