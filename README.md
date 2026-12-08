@@ -2,7 +2,7 @@
 
 로컬 PC에서 사용하는 가벼운 Python 기반 코딩 에이전트. 대화 세션·요약·사용자 프롬프트는 **로컬 전용**이며 GitHub에는 프로그램 소스와 공개 가능한 프로젝트 규칙만 보관합니다.
 
-**버전:** v0.14.9 — 간결한 CLI, 로컬 세션·프롬프트 관리, 비용·권한 최적화
+**버전:** v0.14.10 — 간결한 CLI, 로컬 세션·프롬프트 관리, 비용·권한 최적화
 
 ## 1. 최초 설치 — Clone 후 한 번만
 
@@ -55,7 +55,8 @@ LLM_HISTORY_DIR=
 |---|---|
 | `llm` | 현재 폴더의 세션으로 REPL 대화 시작 |
 | `llm "질문"` | 질문·작업을 **한 번 실행한 후 종료** |
-| `llm bal` | DeepSeek API 잔액 조회 |
+| `llm bal` 또는 `llm /bal` | DeepSeek API 잔액 조회 |
+| `llm api-info` | 적용된 API 키 설정 출처 확인 (키 값 비공개, API 호출 없음) |
 | `llm help` | 간단한 사용법 |
 | `llm session` | 로컬 세션 관리 메뉴 |
 
@@ -140,3 +141,9 @@ LLM_DIAG_MAX_TOKENS=1024
 ### v0.14.9 기본 모드
 
 `LLM_DEFAULT_MODE=chat` (기본값): 매 질문 독립 처리, 도구·프로젝트 지침·대화 기록 없음. `LLM_DEFAULT_MODE=agent`는 기존 맥락 기반 동작. `llm --agent "질문"` 또는 `llm agent`로 명시 전환, REPL에서는 `/agent`, `/chat`. PLAN과 --ref는 맥락을 사용합니다. CHAT은 사고 모드를 끄고 응답합니다. .env의 값 뒤 공백과 # 설명 주석을 지원합니다.
+
+### v0.14.10 인증 및 잔액 조회 개선
+
+- 터미널에서 `llm /bal`, `llm /balance`도 잔액 조회 명령으로 처리합니다.
+- HTTP 401은 스트리밍에서 비스트리밍으로 재시도하지 않고 키 점검 방법을 안내합니다.
+- `llm api-info`는 API 호출 없이 키 설정 여부와 출처를 보여 줍니다. 키 값은 출력하지 않습니다. 셸 환경변수 → `LLM_ENV_FILE` → 저장소 `.env` → `/etc/env/.env` 순서이며, 이미 설정된 값(빈 값 포함)을 덮어쓰지 않습니다. 오래된 셸 환경변수를 제외하려면 Linux/macOS에서 `env -u DEEPSEEK_API_KEY llm bal`을 사용하세요.

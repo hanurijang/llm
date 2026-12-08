@@ -81,6 +81,18 @@ class LauncherResolution(unittest.TestCase):
             self.assertEqual(proc.returncode, 1)
             self.assertIn("agent.py", proc.stderr)
 
+    def test_api_info_reports_launcher_source_without_key(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "custom.env"
+            config.write_text("DEEPSEEK_API_KEY=test-secret-not-for-output\n", encoding="utf-8")
+            env = dict(os.environ)
+            env.pop("DEEPSEEK_API_KEY", None)
+            env.update(LLM_ENV_FILE=str(config), LLM_PYTHON=sys.executable)
+            proc = subprocess.run([str(WRAPPER), "api-info"], capture_output=True, text=True, env=env, timeout=30)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn(str(config), proc.stdout)
+            self.assertNotIn("test-secret-not-for-output", proc.stdout + proc.stderr)
+
     def test_llm_python_override(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             bin_dir = Path(tmp) / "bin"

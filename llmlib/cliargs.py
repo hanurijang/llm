@@ -98,8 +98,10 @@ def expand(argv: list[str]) -> tuple[list[str], str | None]:
         return ["--undo", *rest], None
     if head == "plan":
         return ["--plan", *rest], None
-    if head in {"bal", "balance"}:
+    if head in {"bal", "balance", "/bal", "/balance"}:
         return ["--balance", *rest], None
+    if head == "api-info":
+        return ["--api-info", *rest], None
     if head == "help":
         return ["--help", *rest], None
     if head == "rules":

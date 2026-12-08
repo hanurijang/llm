@@ -28,6 +28,9 @@ fi
 
 # 환경변수 파일(.env) 로드: 1) $LLM_ENV_FILE 2) 저장소 폴더의 .env 3) /etc/env/.env
 # 이미 설정된 변수는 건드리지 않으므로 앞 파일이 우선한다(agent.py와 같은 규칙).
+# 키의 값은 전달하지 않고 설정 출처만 Python 진입점에 알려준다.
+unset _LLM_DEEPSEEK_KEY_SOURCE
+_llm_key_source=""
 load_env_file() {
     local file="$1" line key val
     [ -f "$file" ] || return 0
@@ -40,6 +43,7 @@ load_env_file() {
         key="${key%"${key##*[![:space:]]}"}"      # 키 뒤 공백 제거
         case "$key" in export\ *) key="${key#export }";; esac
         [[ "$key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || continue
+        case "$key" in _LLM_DEEPSEEK_KEY_SOURCE|_llm_key_source) continue ;; esac
         [ -n "${!key+x}" ] && continue            # 이미 있으면 유지(앞 파일 우선)
         val="${val#"${val%%[![:space:]]*}"}"      # 값 앞 공백 제거
         # Strip whitespace-delimited comments outside quotes; never evaluate shell code.
@@ -63,12 +67,14 @@ load_env_file() {
             \'*\') val="${val#\'}"; val="${val%\'}" ;;
         esac
         export "$key=$val"
+        if [ "$key" = DEEPSEEK_API_KEY ]; then _llm_key_source="$file"; fi
     done < "$file"
 }
 
 load_env_file "${LLM_ENV_FILE:-}"
 load_env_file "$DIR/.env"
 load_env_file /etc/env/.env
+if [ -n "$_llm_key_source" ]; then export _LLM_DEEPSEEK_KEY_SOURCE="$_llm_key_source"; fi
 
 # python 실행기: LLM_PYTHON 으로 바꿀 수 있다(예: macOS 기본 python3 가 3.9 일 때
 # `LLM_PYTHON=python3.12 llm …`). 기본은 python3.

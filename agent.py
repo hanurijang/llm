@@ -63,12 +63,14 @@ from llmlib.shell_policy import (
 )
 
 # 실행 배너에 표시할 버전. 사용자에게 보이는 동작이 바뀌면 함께 올린다.
-VERSION = "0.14.9"
+VERSION = "0.14.10"
 
 # 환경변수 파일(.env) 조회 위치. 앞이 우선이고, 시스템 공용 파일은 마지막 폴백이다.
 # (`LLM_ENV_FILE`을 지정하면 그 경로가 가장 먼저 읽힌다.)
 LOCAL_ENV_FILE = Path(__file__).resolve().parent / ".env"
 SYSTEM_ENV_FILE = Path("/etc/env/.env")
+API_KEY_SOURCE: str | None = None
+API_KEY_SOURCE_ENV = "_LLM_DEEPSEEK_KEY_SOURCE"
 
 API_URL = "https://api.deepseek.com/chat/completions"
 BALANCE_URL = "https://api.deepseek.com/user/balance"
@@ -683,6 +685,9 @@ def load_dotenv(*paths: Path) -> list[Path]:
     **앞의 파일이 우선**한다(같은 키가 뒤 파일에 있어도 앞 값 유지).
     실제로 읽은 파일 목록을 돌려준다(경로만, 값은 반환하지 않음).
     """
+    global API_KEY_SOURCE
+    launcher_source = os.environ.pop(API_KEY_SOURCE_ENV, None)
+    API_KEY_SOURCE = (launcher_source or "셸 환경변수") if "DEEPSEEK_API_KEY" in os.environ else None
     candidates: list[Path] = []
     override = os.environ.get("LLM_ENV_FILE", "").strip()
     if override:
@@ -719,8 +724,10 @@ def load_dotenv(*paths: Path) -> list[Path]:
                     pass
             else:
                 val = re.split(r"\s+#", val, maxsplit=1)[0].rstrip()
-            if key and key not in os.environ:
+            if key and key != API_KEY_SOURCE_ENV and key not in os.environ:
                 os.environ[key] = val
+                if key == "DEEPSEEK_API_KEY":
+                    API_KEY_SOURCE = str(path)
         loaded.append(path)
     return loaded
 
@@ -730,12 +737,21 @@ def env_flag(name: str) -> bool:
     return os.environ.get(name, "").strip().lower() in {"1", "true", "yes", "on", "y"}
 
 
+def cmd_api_info() -> int:
+    """API에 접속하지 않고 실제 키 설정 출처만 확인한다(키 값은 표시하지 않는다)."""
+    configured = bool(os.environ.get("DEEPSEEK_API_KEY", "").strip())
+    print(f"DEEPSEEK_API_KEY: {'설정됨' if configured else '미설정 또는 빈 값'}")
+    print(f"출처: {API_KEY_SOURCE or '없음'}")
+    print("우선순위: 셸 환경변수 → LLM_ENV_FILE → 저장소 .env → /etc/env/.env")
+    return 0 if configured else 1
+
+
 def api_key() -> str:
     key = os.environ.get("DEEPSEEK_API_KEY", "").strip()
     if not key:
         eprint(
             "DEEPSEEK_API_KEY가 없습니다. .env(저장소 폴더), /etc/env/.env "
-            "또는 환경변수를 확인하세요."
+            "또는 환경변수를 확인하세요. 출처 확인: llm api-info"
         )
         sys.exit(1)
     return key
@@ -3854,6 +3870,18 @@ FINAL_MAX_OUTPUT = 4096
 AGENT_MAX_OUTPUT = 4096
 DIAG_PATH = Path.home() / ".local/share/llm/api_diagnostic.jsonl"
 
+class AuthenticationError(RuntimeError):
+    """API 키 인증 실패: 스트리밍/비스트리밍 재시도 금지."""
+
+
+def authentication_error() -> AuthenticationError:
+    return AuthenticationError(
+        "API HTTP 401: DeepSeek API 키 인증 실패. "
+        "llm api-info로 키 설정 출처를 확인하고 유효한 키로 변경하세요. "
+        "키 관리: https://platform.deepseek.com/api_keys"
+    )
+
+
 class InsufficientBalance(RuntimeError):
     """API 결제 잔액 부족: 재시도하지 않는다."""
     pass
@@ -3933,6 +3961,8 @@ def _http_json(url: str, payload: dict[str, Any] | None = None, timeout: int = 1
             body = resp.read().decode("utf-8")
     except urllib.error.HTTPError as exc:
         err = exc.read().decode("utf-8", errors="replace")
+        if exc.code == 401:
+            raise authentication_error() from exc
         if exc.code == 402:
             raise InsufficientBalance("DeepSeek API 잔액이 부족합니다. /bal 또는 llm bal로 잔액을 확인하고 충전해 주세요: https://platform.deepseek.com/top_up") from exc
         raise RuntimeError(f"API HTTP {exc.code}: {err[:500]}") from exc
@@ -4055,6 +4085,8 @@ def _stream_chat(
                     finish = str(choice["finish_reason"])
     except urllib.error.HTTPError as exc:
         err = exc.read().decode("utf-8", errors="replace")
+        if exc.code == 401:
+            raise authentication_error() from exc
         if exc.code == 402:
             raise InsufficientBalance("DeepSeek API 잔액이 부족합니다. /bal 또는 llm bal로 잔액을 확인하고 충전해 주세요: https://platform.deepseek.com/top_up") from exc
         raise RuntimeError(f"API HTTP {exc.code}: {err[:500]}") from exc
@@ -4139,7 +4171,7 @@ def complete(
                 stream=True,
             )
         except RuntimeError as exc:
-            if DIAG_ENABLED or isinstance(exc, (DiagnosticLimit, InsufficientBalance)) or str(exc).startswith("API HTTP 402:"):
+            if DIAG_ENABLED or isinstance(exc, (DiagnosticLimit, InsufficientBalance, AuthenticationError)) or str(exc).startswith(("API HTTP 401:", "API HTTP 402:")):
                 raise
             print_warn(
                 f"스트리밍 실패, 비스트리밍으로 재시도합니다 ({exc}).",
@@ -5379,7 +5411,8 @@ def print_cli_help() -> None:
     for command, desc in (
         ("llm", "대화형 REPL"),
         ('llm "질문"', "한 번 실행하고 종료"),
-        ("llm bal", "현재 API 잔액"),
+        ("llm bal / llm /bal", "현재 API 잔액"),
+        ("llm api-info", "API 키 설정 출처 (키 비공개)"),
         ("llm --diagnostic", "API 진단 모드 (최대 8회)"),
         ("llm session", "로컬 세션 관리 메뉴"),
         ("llm help", "명령어 도움말"),
@@ -6305,6 +6338,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         help="이번 실행은 원격의 최신 대화 기록을 자동으로 받아오지 않음 (LLM_AUTO_PULL=0과 동일)",
     )
     parser.add_argument("--balance", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--api-info", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--view", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--run", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--clear", action="store_true", help=argparse.SUPPRESS)
@@ -6362,6 +6396,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.help:
         print_cli_help()
         return 0
+    if args.api_info:
+        return cmd_api_info()
     if args.balance:
         return cmd_balance()
     if args.chat and args.prompt and not (args.interactive or args.view or args.run or args.clear or args.delete or args.summarize or args.undo or args.rules or args.init_rules or args.session_adopt or args.list_sessions or args.sync_history or args.allow_list or args.allow_clear or args.shell_log is not None or args.shell_log_clear):
